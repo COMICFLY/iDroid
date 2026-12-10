@@ -4311,3 +4311,58 @@ index d7198422e99cd769b25ab65323f0fc04622aec60..26015f6de14b14cc2f4b20a3acc24b1e
  newTextureWithDescriptor: implemented
  newTextureWithDescriptor:iosurface:plane: implemented
  newTextureWithDescriptor:iosurface:plane:slice: implemented
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -297,6 +297,51 @@ pub fn of_descriptor(
+     let mut d = rt::RenderPipelineDescriptor::new(rt::StageSource::Function(vertex));
+     d.fragment = fragment;
+     fields(&mut d, desc).map_err(refused)?;
++    // Mobile Vulkan GPUs (e.g. Adreno 750) report maxFragmentDualSrcAttachments = 1, so
++    // Vulkan rejects pipelines that combine dual-source blending with >= 2 colour attachments.
++    #[cfg(target_os = "android")]
++    {
++        let active_colors = d.color_attachments.iter().filter(|a| a.is_some()).count();
++        if active_colors > 1 {
++            let map_dual = |f: BlendFactor| match f {
++                BlendFactor::Source1Color | BlendFactor::Source1Alpha => BlendFactor::SourceAlpha,
++                BlendFactor::OneMinusSource1Color | BlendFactor::OneMinusSource1Alpha => {
++                    BlendFactor::OneMinusSourceAlpha
++                }
++                other => other,
++            };
++            let mut downgraded = false;
++            for a in d.color_attachments.iter_mut().flatten() {
++                if !a.blending_enabled {
++                    continue;
++                }
++                let before = (
++                    a.source_rgb_blend_factor,
++                    a.destination_rgb_blend_factor,
++                    a.source_alpha_blend_factor,
++                    a.destination_alpha_blend_factor,
++                );
++                a.source_rgb_blend_factor = map_dual(a.source_rgb_blend_factor);
++                a.destination_rgb_blend_factor = map_dual(a.destination_rgb_blend_factor);
++                a.source_alpha_blend_factor = map_dual(a.source_alpha_blend_factor);
++                a.destination_alpha_blend_factor = map_dual(a.destination_alpha_blend_factor);
++                let after = (
++                    a.source_rgb_blend_factor,
++                    a.destination_rgb_blend_factor,
++                    a.source_alpha_blend_factor,
++                    a.destination_alpha_blend_factor,
++                );
++                if before != after {
++                    downgraded = true;
++                }
++            }
++            if downgraded {
++                eprintln!(
++                    "reims-vgpu: downgraded multi-attachment dual-source blend ({active_colors} colors)"
++                );
++            }
++        }
++    }
+     let mut formats = [0; 8];
+     for (index, c) in &desc.colors {
+         let slot = usize::try_from(*index).ok();
