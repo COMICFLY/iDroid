@@ -460,6 +460,14 @@ void add_virtual_services() {
   hid.chain = {"IOHIDResource", "IOService", "IORegistryEntry", "OSObject"};
   publish(std::move(hid));
 
+  // libSMC opens AppleSMC and enumerates keys via SMCGetKeyFromIndex until it gets -4
+  // (kSMCKeyNotFound). Without an AppleSMC node, SMCOpenConnection returns null and
+  // PerfPowerServices (PowerlogLiteOperators) spins for 2^32 iterations on -1 != -4.
+  Node smc;
+  smc.name = smc.cls = "AppleSMC";
+  smc.chain = {"AppleSMC", "IOService", "IORegistryEntry", "OSObject"};
+  publish(std::move(smc));
+
   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
   if (!gpu::present()) return;
   auto str = [](const char* s) {
@@ -2126,6 +2134,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // SWSystemActivityAssertion (BKBootUIPresenter, BacklightServices) to
         // hang waiting for the next wake instead of activating immediately.
         oscal[0] = 1;
+      } else if (cls == "AppleSMC") {
+        // AppleSMCUserClient: selector 0/1 open/close succeed; selector 2 (kSMCHandleYPCEvent)
+        // uses a 0xa8-byte SMCParamStruct whose status byte at +0x28 is 0xb8 (kSMCKeyNotFound,
+        // mapped to -4 by libSMC) when no SMC keys exist.
+        if (selector == 2 && inband_out > 0x28) {
+          obytes[0x28] = 0xb8;
+        } else if (selector > 1) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
       } else if (conforms(g_nodes[cn.node], "IOHIDEventService")) {
         // IOHIDEventServiceUserClient: 0 open(options), 1 close. Nothing here answers
         // copyEvent or takes element values.

@@ -30,6 +30,7 @@
 #include "trap.h"
 #include "proc.h"
 #include "shm.h"
+#include "vm.h"
 #include "gen/trap_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -43,6 +44,64 @@ template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
+
+// ---- POSIX AIO (synchronous completion) -----------------------------------------------
+// MediaToolbox (mediaplaybackd) flushes media cache blocks with aio_write(319) and loops
+// forever if it gets ENOSYS instead of 0/EAGAIN. Executing AIO synchronously on submit
+// avoids the spin loop and keeps FigFileCache functional.
+struct AioSlot {
+  uint64_t cb;
+  ssize_t ret;
+  int err;
+  bool used;
+};
+constexpr int kMaxAio = 128;
+std::atomic<uint32_t> g_aio_lock{0};
+AioSlot g_aio[kMaxAio];
+
+struct AioHold {
+  AioHold() {
+    uint32_t expected = 0;
+    while (!g_aio_lock.compare_exchange_weak(expected, 1, std::memory_order_acquire)) expected = 0;
+  }
+  ~AioHold() { g_aio_lock.store(0, std::memory_order_release); }
+};
+
+struct DarwinAiocb {
+  int32_t fildes;
+  int32_t pad0;
+  int64_t offset;
+  uint64_t buf;
+  uint64_t nbytes;
+};
+static_assert(sizeof(DarwinAiocb) == 0x20);
+
+bool aio_store(uint64_t cb, ssize_t ret, int err) {
+  AioHold h;
+  int free_i = -1;
+  for (int i = 0; i < kMaxAio; ++i) {
+    if (g_aio[i].used && g_aio[i].cb == cb) {
+      g_aio[i] = {cb, ret, err, true};
+      return true;
+    }
+    if (!g_aio[i].used && free_i < 0) free_i = i;
+  }
+  if (free_i < 0) return false;
+  g_aio[free_i] = {cb, ret, err, true};
+  return true;
+}
+
+bool aio_find(uint64_t cb, AioSlot* out, bool erase) {
+  AioHold h;
+  for (int i = 0; i < kMaxAio; ++i) {
+    if (g_aio[i].used && g_aio[i].cb == cb) {
+      if (out) *out = g_aio[i];
+      if (erase) g_aio[i].used = false;
+      return true;
+    }
+  }
+  return false;
+}
 
 // ---- mounts ---------------------------------------------------------------------------
 
@@ -661,6 +720,58 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_fsync: case B_fsync_nocancel:
       *out = fcntl(static_cast<int>(a[0]), F_GETFD) < 0 ? Sys::fail(d::EBADF_) : Sys::ok();
       return true;
+    case B_aio_read: case B_aio_write: {
+      uint64_t cba = a[0];
+      if (!vm::range_in_guest(cba, sizeof(DarwinAiocb))) { *out = Sys::fail(d::EFAULT_); return true; }
+      DarwinAiocb cb;
+      memcpy(&cb, gp<void>(cba), sizeof cb);
+      if (cb.fildes < 0 || fcntl(cb.fildes, F_GETFD) < 0) { *out = Sys::fail(d::EBADF_); return true; }
+      if (cb.nbytes > (256ull << 20) || (cb.nbytes && !vm::range_in_guest(cb.buf, cb.nbytes))) {
+        *out = Sys::fail(d::EFAULT_);
+        return true;
+      }
+      ssize_t r;
+      if (n == B_aio_read) {
+        auto do_read = [&] {
+          ssize_t res;
+          do { res = pread(cb.fildes, gp<void>(cb.buf), cb.nbytes, cb.offset); } while (res < 0 && errno == EINTR);
+          return res;
+        };
+        r = do_read();
+        if (r < 0 && errno == EFAULT && cb.nbytes && memobj::prepare_write(cb.buf, cb.nbytes)) r = do_read();
+      } else {
+        do { r = pwrite(cb.fildes, gp<const void>(cb.buf), cb.nbytes, cb.offset); } while (r < 0 && errno == EINTR);
+      }
+      int aerr = r < 0 ? d::err(errno) : 0;
+      *out = aio_store(cba, r, aerr) ? Sys::ok(0) : Sys::fail(d::EAGAIN_);
+      return true;
+    }
+    case B_aio_fsync: {
+      uint64_t cba = a[1];
+      if (!vm::range_in_guest(cba, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+      int32_t fd = 0;
+      memcpy(&fd, gp<void>(cba), 4);
+      if (fd < 0 || fcntl(fd, F_GETFD) < 0) { *out = Sys::fail(d::EBADF_); return true; }
+      *out = aio_store(cba, 0, 0) ? Sys::ok(0) : Sys::fail(d::EAGAIN_);
+      return true;
+    }
+    case B_aio_error: {
+      AioSlot s{};
+      *out = aio_find(a[0], &s, false) ? Sys::ok(static_cast<uint64_t>(s.err)) : Sys::fail(d::EINVAL_);
+      return true;
+    }
+    case B_aio_return: {
+      AioSlot s{};
+      if (!aio_find(a[0], &s, true)) { *out = Sys::fail(d::EINVAL_); return true; }
+      *out = s.err ? Sys::fail(s.err) : Sys::ok(static_cast<uint64_t>(s.ret));
+      return true;
+    }
+    case B_aio_suspend: case B_aio_suspend_nocancel:
+      *out = Sys::ok(0);
+      return true;
+    case B_aio_cancel:
+      *out = Sys::ok(1);  // AIO_ALLDONE
+      return true;
     case B_sync: *out = Sys::ok(); return true;
     case B_chdir:
       *out = (e = path::chdir(gstr(a[0]))) ? Sys::fail(e) : Sys::ok();
@@ -1015,6 +1126,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     default:
       return false;
   }
+}
+
+void reset_aio_after_fork() {
+  g_aio_lock.store(0, std::memory_order_relaxed);
+  for (auto& s : g_aio) s.used = false;
 }
 
 }  // namespace idroid::trap

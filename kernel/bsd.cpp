@@ -767,7 +767,10 @@ std::atomic<int> g_ulock_waiters_lock{0};
 
 }  // namespace
 
+void reset_aio_after_fork();
+
 void reset_sync_after_fork() {
+  reset_aio_after_fork();
   memobj::reset_lock_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
   g_ulock_waiters_lock.store(0);
