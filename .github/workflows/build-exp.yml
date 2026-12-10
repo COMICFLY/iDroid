@@ -2,6 +2,11 @@ name: Build Experimental APK (Net + WebKit + AssistiveTouch + GPU DualSrc Fix)
 
 on:
   workflow_dispatch:
+    inputs:
+      build_gpu:
+        description: 'Rebuild Rust GPU libraries (libreims_vgpu.so)'
+        type: boolean
+        default: false
   push:
     branches: ['exp/**']
 
@@ -34,7 +39,19 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld ninja-build cmake zip unzip
 
+      - name: Check whether GPU patches changed
+        id: gpu
+        run: |
+          if [ "${{ inputs.build_gpu }}" = "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only HEAD~1 HEAD 2>/dev/null | grep -q '^gpu/patches/'; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/cache@v4
+        if: steps.gpu.outputs.build == 'true'
         with:
           path: |
             ~/.cargo/registry
@@ -44,6 +61,7 @@ jobs:
           restore-keys: gpu-linux-
 
       - name: Fetch & patch GPU sources (reims-vgpu + metal2vulkan)
+        if: steps.gpu.outputs.build == 'true'
         run: |
           set -euo pipefail
           scripts/gpu-sources.sh
@@ -52,6 +70,7 @@ jobs:
           rustup target add aarch64-linux-android
 
       - name: Build GPU library & host (libreims_vgpu.so, reims-vgpu-compile, gpu-host)
+        if: steps.gpu.outputs.build == 'true'
         run: |
           set -euo pipefail
           scripts/build-gpu.sh lib host
@@ -214,10 +233,12 @@ jobs:
           scripts/build-apk.sh
           mkdir -p out
           cp build/apk/base.apk out/base-exp.apk
-          STRIP="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
-          "$STRIP" -o out/libgpuhost.so build/gpu/host/bin/gpu-host
-          "$STRIP" -o out/libreims_vgpu.so build/gpu/host/lib/libreims_vgpu.so
-          "$STRIP" -o out/libreims_vgpu_compile.so build/gpu/host/bin/reims-vgpu-compile
+          if [ "${{ steps.gpu.outputs.build }}" = "true" ]; then
+            STRIP="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+            "$STRIP" -o out/libgpuhost.so build/gpu/host/bin/gpu-host
+            "$STRIP" -o out/libreims_vgpu.so build/gpu/host/lib/libreims_vgpu.so
+            "$STRIP" -o out/libreims_vgpu_compile.so build/gpu/host/bin/reims-vgpu-compile
+          fi
           ls -lh out/
 
       - uses: actions/upload-artifact@v4
