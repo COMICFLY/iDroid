@@ -1,0 +1,248 @@
+name: Build Experimental APK (Net + WebKit + AssistiveTouch + GPU DualSrc Fix)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_gpu:
+        description: 'Rebuild Rust GPU libraries (libreims_vgpu.so)'
+        type: boolean
+        default: false
+  push:
+    branches: ['exp/**']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: Setup Android SDK, NDK, CMake, Ninja, LLVM/lld
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$SDK/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          SDKMAN="$(find "$SDK/cmdline-tools" -name sdkmanager 2>/dev/null | head -1)"
+          yes | "$SDKMAN" --licenses >/dev/null || true
+          "$SDKMAN" "ndk;29.0.14206865" "platforms;android-36" "build-tools;36.0.0"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld ninja-build cmake zip unzip
+
+      - name: Check whether GPU patches changed
+        id: gpu
+        run: |
+          if [ "${{ inputs.build_gpu }}" = "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only HEAD~1 HEAD 2>/dev/null | grep -q '^gpu/patches/'; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/cache@v4
+        if: steps.gpu.outputs.build == 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu/target
+          key: gpu-linux-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*') }}
+          restore-keys: gpu-linux-
+
+      - name: Fetch & patch GPU sources (reims-vgpu + metal2vulkan)
+        if: steps.gpu.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          scripts/gpu-sources.sh
+          cd work/src/reims-vgpu
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+
+      - name: Build GPU library & host (libreims_vgpu.so, reims-vgpu-compile, gpu-host)
+        if: steps.gpu.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          scripts/build-gpu.sh lib host
+          ls -lh build/gpu/host/bin/ build/gpu/host/lib/
+
+      - name: Build ikernel (Android arm64)
+        run: |
+          set -euo pipefail
+          scripts/build.sh
+          ls -lh build/android/ikernel
+
+      - name: Cross-compile idroid-dns (iOS arm64 Mach-O via clang + ld64.lld)
+        run: |
+          set -euo pipefail
+          mkdir -p build/ios-inc/dispatch build/ios-inc/sys build/ios-inc/xpc build/guest-dns
+
+          cat > build/ios-inc/stdint.h <<'H'
+          #pragma once
+          typedef signed char int8_t;
+          typedef unsigned char uint8_t;
+          typedef short int16_t;
+          typedef unsigned short uint16_t;
+          typedef int int32_t;
+          typedef unsigned int uint32_t;
+          typedef long long int64_t;
+          typedef unsigned long long uint64_t;
+          typedef long intptr_t;
+          typedef unsigned long uintptr_t;
+          H
+
+          cat > build/ios-inc/stdio.h <<'H'
+          #pragma once
+          #include <stddef.h>
+          int snprintf(char *str, size_t size, const char *format, ...);
+          H
+
+          cat > build/ios-inc/string.h <<'H'
+          #pragma once
+          #include <stddef.h>
+          void *memcpy(void *dst, const void *src, size_t n);
+          int strcmp(const char *s1, const char *s2);
+          size_t strlen(const char *s);
+          H
+
+          cat > build/ios-inc/sys/sysctl.h <<'H'
+          #pragma once
+          #include <stddef.h>
+          int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
+          H
+
+          cat > build/ios-inc/dispatch/dispatch.h <<'H'
+          #pragma once
+          #include <stdint.h>
+          typedef void *dispatch_queue_t;
+          typedef void (^dispatch_block_t)(void);
+          #define QOS_CLASS_USER_INITIATED 0x19
+          dispatch_queue_t dispatch_get_global_queue(intptr_t identifier, uintptr_t flags);
+          void dispatch_async(dispatch_queue_t queue, dispatch_block_t block);
+          void dispatch_main(void) __attribute__((noreturn));
+          H
+
+          cat > build/ios-inc/xpc/xpc.h <<'H'
+          #pragma once
+          #include <stddef.h>
+          #include <stdint.h>
+          #include <dispatch/dispatch.h>
+          typedef void *xpc_object_t;
+          typedef xpc_object_t xpc_connection_t;
+          typedef const struct _xpc_type_s *xpc_type_t;
+          typedef void (^xpc_handler_t)(xpc_object_t object);
+          extern const struct _xpc_type_s _xpc_type_connection;
+          extern const struct _xpc_type_s _xpc_type_dictionary;
+          extern const struct _xpc_type_s _xpc_type_error;
+          #define XPC_TYPE_CONNECTION (&_xpc_type_connection)
+          #define XPC_TYPE_DICTIONARY (&_xpc_type_dictionary)
+          #define XPC_TYPE_ERROR (&_xpc_type_error)
+          #define XPC_CONNECTION_MACH_SERVICE_LISTENER (1ULL << 0)
+          xpc_type_t xpc_get_type(xpc_object_t object);
+          xpc_object_t xpc_retain(xpc_object_t object);
+          void xpc_release(xpc_object_t object);
+          void xpc_connection_set_event_handler(xpc_connection_t connection, xpc_handler_t handler);
+          void xpc_connection_resume(xpc_connection_t connection);
+          void xpc_connection_cancel(xpc_connection_t connection);
+          void xpc_connection_send_message(xpc_connection_t connection, xpc_object_t message);
+          xpc_object_t xpc_dictionary_create(const char *const *keys, const xpc_object_t *values, size_t count);
+          xpc_object_t xpc_dictionary_create_reply(xpc_object_t original);
+          void xpc_dictionary_set_uint64(xpc_object_t xdict, const char *key, uint64_t value);
+          void xpc_dictionary_set_int64(xpc_object_t xdict, const char *key, int64_t value);
+          void xpc_dictionary_set_data(xpc_object_t xdict, const char *key, const void *bytes, size_t length);
+          void xpc_dictionary_set_string(xpc_object_t xdict, const char *key, const char *string);
+          void xpc_dictionary_set_value(xpc_object_t xdict, const char *key, xpc_object_t value);
+          const char *xpc_dictionary_get_string(xpc_object_t xdict, const char *key);
+          xpc_object_t xpc_dictionary_get_value(xpc_object_t xdict, const char *key);
+          uint64_t xpc_dictionary_get_uint64(xpc_object_t xdict, const char *key);
+          xpc_object_t xpc_array_create(const xpc_object_t *objects, size_t count);
+          void xpc_array_append_value(xpc_object_t xarray, xpc_object_t value);
+          H
+
+          cat > build/ios-inc/libSystem.B.tbd <<'TBD'
+          --- !tapi-tbd
+          tbd-version: 4
+          targets: [ arm64-ios ]
+          install-name: '/usr/lib/libSystem.B.dylib'
+          exports:
+            - targets: [ arm64-ios ]
+              symbols:
+                - __Block_copy
+                - __Block_object_assign
+                - __Block_object_dispose
+                - __Block_release
+                - __NSConcreteGlobalBlock
+                - __NSConcreteStackBlock
+                - ___stack_chk_fail
+                - ___stack_chk_guard
+                - __xpc_type_connection
+                - __xpc_type_dictionary
+                - __xpc_type_error
+                - _dispatch_async
+                - _dispatch_get_global_queue
+                - _dispatch_main
+                - _memcpy
+                - _snprintf
+                - _strcmp
+                - _strlen
+                - _sysctlbyname
+                - _xpc_array_append_value
+                - _xpc_array_create
+                - _xpc_connection_cancel
+                - _xpc_connection_create_mach_service
+                - _xpc_connection_resume
+                - _xpc_connection_send_message
+                - _xpc_connection_set_event_handler
+                - _xpc_dictionary_create
+                - _xpc_dictionary_create_reply
+                - _xpc_dictionary_get_string
+                - _xpc_dictionary_get_uint64
+                - _xpc_dictionary_get_value
+                - _xpc_dictionary_set_data
+                - _xpc_dictionary_set_int64
+                - _xpc_dictionary_set_string
+                - _xpc_dictionary_set_uint64
+                - _xpc_dictionary_set_value
+                - _xpc_get_type
+                - _xpc_release
+                - _xpc_retain
+          ...
+          TBD
+
+          clang --target=arm64-apple-ios17.0 -O1 -Wall -fblocks -fno-stack-protector \
+            -isystem build/ios-inc -c guest/dns/idroid-dns.c -o build/guest-dns/idroid-dns.o
+          ld64.lld -arch arm64 -platform_version ios 17.0 17.0 \
+            -o build/guest-dns/idroid-dns build/guest-dns/idroid-dns.o build/ios-inc/libSystem.B.tbd \
+            -adhoc_codesign
+          file build/guest-dns/idroid-dns
+          ls -lh build/guest-dns/idroid-dns
+
+      - name: Build Android APK & stage stripped GPU binaries
+        run: |
+          set -euo pipefail
+          scripts/build-apk.sh
+          mkdir -p out
+          cp build/apk/base.apk out/base-exp.apk
+          if [ "${{ steps.gpu.outputs.build }}" = "true" ]; then
+            STRIP="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+            "$STRIP" -o out/libgpuhost.so build/gpu/host/bin/gpu-host
+            "$STRIP" -o out/libreims_vgpu.so build/gpu/host/lib/libreims_vgpu.so
+            "$STRIP" -o out/libreims_vgpu_compile.so build/gpu/host/bin/reims-vgpu-compile
+          fi
+          ls -lh out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iDroid-exp-gpu-parts
+          path: out/
+          if-no-files-found: error
