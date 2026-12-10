@@ -10,6 +10,7 @@
 // (kOpen), the others join it (kAttach). The client lives until one of its connections ends,
 // which is the process's close of it, or its death.
 #pragma once
+#include <atomic>
 #include <cstdint>
 
 namespace idroid::gpulink {
@@ -79,6 +80,11 @@ enum Op : uint32_t {
   // The surface in[0] is gone from every process: returns once no block names its pages, so
   // they may be another surface's. kIOReturnTimeout where one still does. Of no client.
   kSurfaceGone = 14,
+
+  // Attaches a per-client shared-memory RPC and completion-wake channel for `client`/`key`.
+  // The reply carries a memfd of sizeof(ShmChannel) as SCM_RIGHTS, and this connection's
+  // thread serves the channel's slots until the client or connection ends.
+  kAttachShm = 15,
 };
 
 struct Request {
@@ -106,6 +112,39 @@ struct Reply {
   uint64_t map_offset;
   uint64_t map_size;
   uint64_t out[kScalars];
+};
+
+// Per-client shared-memory channel for hot non-blocking methods and WaitCompletions.
+inline constexpr uint32_t kShmSlots = 2;
+inline constexpr uint32_t kShmSlotIdle = 0;
+inline constexpr uint32_t kShmSlotReqReady = 1;
+inline constexpr uint32_t kShmSlotWorking = 2;
+inline constexpr uint32_t kShmSlotReplyReady = 3;
+
+struct alignas(64) ShmSlot {
+  std::atomic<uint32_t> state;          // kShmSlot*
+  std::atomic<uint32_t> guest_waiting;  // 1 while guest sleeps in FUTEX_WAIT(&state)
+  uint32_t pad[14];
+  Request req;
+  Reply rep;
+  // Shared payload: guest writes struct_in before ReqReady; host writes struct_out before ReplyReady.
+  uint8_t payload[kStructMax];
+};
+
+struct alignas(64) ShmChannel {
+  // Fast-path WaitCompletions (selector 0x107): updated by gpu-host's service_loop under lock_.
+  std::atomic<uint64_t> wakes;
+  std::atomic<uint32_t> wakes_seq;      // incremented on every wakes advance or close
+  std::atomic<uint32_t> wakes_waiters;  // >0 while guest WaitCompletions sleeps in futex
+  std::atomic<uint32_t> closed;         // 1 once client or channel is closing
+  uint32_t pad0[11];
+
+  // Fast-path RPC doorbell: incremented by guest when any slot becomes ReqReady (or on close).
+  alignas(64) std::atomic<uint32_t> doorbell;
+  std::atomic<uint32_t> host_sleeping;  // 1 while host serve_shm sleeps in FUTEX_WAIT(&doorbell)
+  uint32_t pad1[14];
+
+  ShmSlot slots[kShmSlots];
 };
 
 }  // namespace idroid::gpulink

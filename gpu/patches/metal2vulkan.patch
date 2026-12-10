@@ -1028,7 +1028,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..226fe295579ffb0d8da19cd9e200ebb3
          // into while the encoder holds it.
          unsafe { self.pass.end(&core.device, self.command) };
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 6613f2ea0c326f154f0f0bd81895e1574b968384..47657920e11f139c3ebc6c1270f879e4b4c685dc 100644
+index 6613f2ea0c326f154f0f0bd81895e1574b968384..8bfff47d30edd89e5a2639e44389589b97bb022d 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
 @@ -5,15 +5,20 @@
@@ -1057,7 +1057,25 @@ index 6613f2ea0c326f154f0f0bd81895e1574b968384..47657920e11f139c3ebc6c1270f879e4
  //! - No inputs: the subpass takes no input attachment and has no dependency. Every other pass
  //!   takes it, and a draw of it reads an attachment through the copy form.
  //!
-@@ -143,8 +148,7 @@ impl Shape {
+@@ -49,6 +54,7 @@ use crate::device::{lock, Core};
+ use crate::error::Error;
+ use crate::pass::{Pass, Target};
+ use crate::reaper::{Free, Job};
++use crate::texture::AttachmentView;
+ use ash::vk;
+ use metal2vulkan::pipeline::IN_PLACE_COLORS;
+ use std::sync::{Arc, Mutex, Weak};
+@@ -56,6 +62,9 @@ use std::sync::{Arc, Mutex, Weak};
+ /// The most render pass objects the device keeps for its recent passes.
+ pub(crate) const KEPT: usize = 64;
+ 
++/// The most framebuffers the device keeps for its recent passes.
++const FB_KEPT: usize = 128;
++
+ /// The attachments' formats and samples of a pass, which a render pipeline knows: what a render
+ /// pass object it is made against holds, and what Vulkan's render pass compatibility compares.
+ #[derive(Clone, PartialEq, Eq, Hash)]
+@@ -143,8 +152,7 @@ impl Shape {
                  })
              })
              .collect();
@@ -1067,7 +1085,7 @@ index 6613f2ea0c326f154f0f0bd81895e1574b968384..47657920e11f139c3ebc6c1270f879e4
          let format = match form.depth {
              vk::Format::UNDEFINED => form.stencil,
              depth => depth,
-@@ -188,6 +192,22 @@ impl Shape {
+@@ -188,6 +196,22 @@ impl Shape {
          shape
      }
  
@@ -1090,7 +1108,7 @@ index 6613f2ea0c326f154f0f0bd81895e1574b968384..47657920e11f139c3ebc6c1270f879e4
      /// Makes the render pass object on `core`'s device.
      ///
      /// Err: [`Error::Vulkan`] where it cannot be made.
-@@ -235,6 +255,16 @@ impl Shape {
+@@ -235,6 +259,16 @@ impl Shape {
              .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
              .color_attachments(&colors)
              .input_attachments(&inputs);
@@ -1107,7 +1125,7 @@ index 6613f2ea0c326f154f0f0bd81895e1574b968384..47657920e11f139c3ebc6c1270f879e4
          if !resolves.is_empty() {
              subpass = subpass.resolve_attachments(&resolves);
          }
-@@ -250,35 +280,79 @@ impl Shape {
+@@ -250,35 +284,79 @@ impl Shape {
                  .depth_stencil_resolve_attachment(resolved);
              subpass = subpass.push_next(&mut resolve);
          }
@@ -1196,7 +1214,7 @@ index 6613f2ea0c326f154f0f0bd81895e1574b968384..47657920e11f139c3ebc6c1270f879e4
          }))
      }
  }
-@@ -289,12 +363,17 @@ impl Shape {
+@@ -289,12 +367,17 @@ impl Shape {
  pub(crate) struct Object {
      core: Arc<Core>,
      pass: vk::RenderPass,
@@ -1214,7 +1232,138 @@ index 6613f2ea0c326f154f0f0bd81895e1574b968384..47657920e11f139c3ebc6c1270f879e4
  }
  
  impl Drop for Object {
-@@ -496,12 +575,16 @@ pub(crate) fn own_input(t: &Target) -> bool {
+@@ -363,9 +446,33 @@ impl<K: PartialEq, V: Clone> Kept<K, V> {
+     }
+ }
+ 
+-/// The render pass objects a device without the feedback loop keeps for its recent passes.
++/// Key identifying a cached `VkFramebuffer` for a render pass object and attachment views.
++#[derive(PartialEq, Eq)]
++struct FbKey {
++    pass: vk::RenderPass,
++    views: Vec<vk::ImageView>,
++    reach: [u32; 2],
++    layers: u32,
++}
++
++/// A cached `VkFramebuffer` guarded by weak references to every `AttachmentView` it names:
++/// a `Weak` keeps its `ArcInner` allocation alive (preventing pointer-address reuse) without
++/// extending the view's strong lifetime or blocking `evict_idle`, so checking
++/// `w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(a))` is immune to Vulkan
++/// `VkImageView` handle reuse (ABA).
++struct CachedFramebuffer {
++    key: FbKey,
++    held: Vec<Weak<AttachmentView>>,
++    framebuffer: Arc<Framebuffer>,
++    used: u64,
++}
++
++/// The render pass objects and framebuffers a device without the feedback loop keeps for its
++/// recent passes.
+ struct Keeps {
+     passes: Kept<Shape, Arc<Object>>,
++    framebuffers: Vec<CachedFramebuffer>,
++    fb_uses: u64,
+ }
+ 
+ impl Keeps {
+@@ -381,6 +488,69 @@ impl Keeps {
+         self.passes.keep(shape.clone(), Arc::clone(&made));
+         Ok(made)
+     }
++
++    /// Finds a live cached framebuffer matching `key` and the exact live `AttachmentView` objects.
++    fn find_framebuffer(
++        &mut self,
++        key: &FbKey,
++        current_held: &[Arc<AttachmentView>],
++    ) -> Option<Arc<Framebuffer>> {
++        self.fb_uses += 1;
++        let uses = self.fb_uses;
++        for entry in &mut self.framebuffers {
++            if entry.key == *key
++                && entry.held.len() == current_held.len()
++                && entry
++                    .held
++                    .iter()
++                    .zip(current_held)
++                    .all(|(w, a)| w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(a)))
++            {
++                entry.used = uses;
++                return Some(Arc::clone(&entry.framebuffer));
++            }
++        }
++        None
++    }
++
++    /// Sweeps dead entries (whose attachment views were dropped) and inserts `fb` under `key`.
++    fn keep_framebuffer(
++        &mut self,
++        key: FbKey,
++        current_held: &[Arc<AttachmentView>],
++        fb: Arc<Framebuffer>,
++    ) {
++        self.framebuffers
++            .retain(|e| e.held.iter().all(|w| w.strong_count() > 0));
++        // Avoid duplicate insertion if two threads raced to create the same framebuffer.
++        if self.framebuffers.iter().any(|e| {
++            e.key == key
++                && e.held.len() == current_held.len()
++                && e.held
++                    .iter()
++                    .zip(current_held)
++                    .all(|(w, a)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(a)))
++        }) {
++            return;
++        }
++        if self.framebuffers.len() >= FB_KEPT {
++            if let Some((at, _)) = self
++                .framebuffers
++                .iter()
++                .enumerate()
++                .min_by_key(|(_, e)| e.used)
++            {
++                self.framebuffers.swap_remove(at);
++            }
++        }
++        self.fb_uses += 1;
++        self.framebuffers.push(CachedFramebuffer {
++            key,
++            held: current_held.iter().map(Arc::downgrade).collect(),
++            framebuffer: fb,
++            used: self.fb_uses,
++        });
++    }
+ }
+ 
+ /// A render pass object pipelines are made against: of `form`, of the own inputs form where
+@@ -405,6 +575,8 @@ impl RenderPasses {
+             compat: Mutex::new(Vec::new()),
+             kept: Mutex::new(Keeps {
+                 passes: Kept::new(),
++                framebuffers: Vec::new(),
++                fb_uses: 0,
+             }),
+         }
+     }
+@@ -437,10 +609,13 @@ impl RenderPasses {
+         Ok(made)
+     }
+ 
+-    /// Forgets every render pass object the device keeps: at its teardown, as each holds the
+-    /// core.
++    /// Forgets every render pass object and framebuffer the device keeps: at its teardown, as
++    /// each holds the core.
+     pub(crate) fn clear(&self) {
+-        lock(&self.kept).passes.clear();
++        let mut kept = lock(&self.kept);
++        kept.framebuffers.clear();
++        kept.passes.clear();
++        drop(kept);
+         lock(&self.compat).clear();
+     }
+ }
+@@ -496,12 +671,16 @@ pub(crate) fn own_input(t: &Target) -> bool {
          && t.attachment.input()
  }
  
@@ -1236,7 +1385,7 @@ index 6613f2ea0c326f154f0f0bd81895e1574b968384..47657920e11f139c3ebc6c1270f879e4
  }
  
  /// What a pass's begins name: its render pass object, and the twin that loads every attachment;
-@@ -563,7 +646,12 @@ impl Begun {
+@@ -563,7 +742,12 @@ impl Begun {
          let contents = vk::SubpassBeginInfo::default().contents(vk::SubpassContents::INLINE);
          // SAFETY: as the caller states; the framebuffer was made with a render pass object
          // compatible with both, of the pass's views; the render area is the framebuffer's.
@@ -1250,7 +1399,36 @@ index 6613f2ea0c326f154f0f0bd81895e1574b968384..47657920e11f139c3ebc6c1270f879e4
      }
  }
  
-@@ -641,9 +729,11 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+@@ -579,11 +763,12 @@ fn stencil_clear(t: &Target) -> u32 {
+     unsafe { t.clear.depth_stencil.stencil }
+ }
+ 
+-/// One attachment of a pass as its render pass object takes it: its description, its view and
+-/// its clear value.
++/// One attachment of a pass as its render pass object takes it: its description, its view, its
++/// `AttachmentView` lifetime anchor (where managed by `AttachmentViews`), and its clear value.
+ struct Laid {
+     described: Described,
+     view: vk::ImageView,
++    held: Option<Arc<AttachmentView>>,
+     clear: vk::ClearValue,
+ }
+ 
+@@ -600,11 +785,13 @@ fn color(t: &Target) -> Laid {
+                 vk::ImageLayout::ATTACHMENT_OPTIMAL,
+             ),
+             view: s.view,
++            held: None,
+             clear: t.clear,
+         },
+         None => Laid {
+             described: Described::color(a.format, a.samples, ops, t.layout),
+             view: a.view,
++            held: a.held.clone(),
+             clear: t.clear,
+         },
+     }
+@@ -641,9 +828,11 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
          (depth, stencil) => {
              let t = depth.as_ref().or(stencil.as_ref()).expect("one is set");
              let a = &t.attachment;
@@ -1263,7 +1441,36 @@ index 6613f2ea0c326f154f0f0bd81895e1574b968384..47657920e11f139c3ebc6c1270f879e4
                  None => unused,
              };
              let (load, store) = aspect(depth, vk::ImageAspectFlags::DEPTH);
-@@ -711,9 +801,9 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+@@ -665,6 +854,7 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+                     layout: t.layout,
+                 },
+                 view: a.view,
++                held: a.held.clone(),
+                 clear,
+             }))
+         }
+@@ -676,9 +866,9 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+     );
+     let mut resolve = |r: &crate::pass::Resolve| {
+         let a = &r.attachment;
+-        let (view, layout) = match &r.stand_in {
+-            Some(s) => (s.view, vk::ImageLayout::ATTACHMENT_OPTIMAL),
+-            None => (a.view, r.layout),
++        let (view, held, layout) = match &r.stand_in {
++            Some(s) => (s.view, None, vk::ImageLayout::ATTACHMENT_OPTIMAL),
++            None => (a.view, a.held.clone(), r.layout),
+         };
+         let mut described = Described::color(a.format, a.samples, resolve_ops, layout);
+         if a.aspects != vk::ImageAspectFlags::COLOR {
+@@ -687,6 +877,7 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+         push(Laid {
+             described,
+             view,
++            held,
+             clear: vk::ClearValue::default(),
+         })
+     };
+@@ -711,9 +902,9 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
              stencil_resolve.map_or(vk::ResolveModeFlags::NONE, |r| r.mode),
          )
      });
@@ -1275,6 +1482,41 @@ index 6613f2ea0c326f154f0f0bd81895e1574b968384..47657920e11f139c3ebc6c1270f879e4
      let input_refs = inputs.then(|| colors[..bound].to_vec());
      let mut kept = lock(&passes.kept);
      let shape = Shape {
+@@ -730,9 +921,32 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+         true => Arc::clone(&begin),
+         false => kept.pass(core, &resumed)?,
+     };
+-    drop(kept);
+     let views: Vec<vk::ImageView> = laid.iter().map(|l| l.view).collect();
+-    let framebuffer = framebuffer(core, &resume, &views, pass)?;
++    let current_held: Option<Vec<Arc<AttachmentView>>> =
++        laid.iter().map(|l| l.held.clone()).collect();
++    let framebuffer = match current_held {
++        Some(current_held) => {
++            let key = FbKey {
++                pass: resume.pass,
++                views,
++                reach: pass.reach,
++                layers: pass.layers,
++            };
++            if let Some(hit) = kept.find_framebuffer(&key, &current_held) {
++                drop(kept);
++                hit
++            } else {
++                drop(kept);
++                let made = framebuffer(core, &resume, &key.views, pass)?;
++                lock(&passes.kept).keep_framebuffer(key, &current_held, Arc::clone(&made));
++                made
++            }
++        }
++        None => {
++            drop(kept);
++            framebuffer(core, &resume, &views, pass)?
++        }
++    };
+     Ok(Begun {
+         held: Arc::new(BegunHeld {
+             begin,
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
 index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fba000e345 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs

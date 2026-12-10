@@ -4,18 +4,23 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/futex.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <initializer_list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 
@@ -54,12 +59,16 @@ constexpr uint32_t kIOGPUConfigSharedMemory = 0x20;  // u64: the shared memory's
 // wire's version 3 in crates/reims-vgpu-graphics/include/reims_graphics_wire.h).
 constexpr uint32_t kRgfxClient = 0x52474658;  // 'RGFX'
 constexpr uint32_t kRgfxSelectorMap = 1;
+constexpr uint32_t kRgfxSelDoorbell = 0;
 constexpr uint32_t kRgfxSelFeatures = 3;
+constexpr uint32_t kRgfxSelSubmitBatch = 5;
+constexpr uint32_t kRgfxSelSurfaceRetire = 9;
 constexpr uint32_t kRgfxSelOpenContext = 0x100;
 constexpr uint32_t kRgfxSelFree = 0x102;
 constexpr uint32_t kRgfxSelWaitCompletions = 0x107;
 constexpr uint32_t kRgfxSelSurfaceBlock = 0x109;
 constexpr uint32_t kRgfxSelDeviceInfo = 0x10b;
+constexpr uint32_t kRgfxSelSurfaceWrites = 0x10c;
 constexpr uint32_t kRgfxWireVersion = 3;
 constexpr uint64_t kRgfxAllocationsOffset = 4ull << 20;
 constexpr uint32_t kRgfxContextObjIdShift = 40;
@@ -179,6 +188,43 @@ std::vector<int> g_idle, g_busy;  // its connections
 uint32_t g_generation = 0;        // bumped at the client's end: a connection of before is stale
 std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the window
 int g_opens = 0;  // the 'RGFX' connections this process holds
+
+struct ShmHandle {
+  gpulink::ShmChannel* ch = nullptr;
+  int sock_fd = -1;
+  std::mutex slot_lock;
+  uint32_t busy_mask = 0;
+  ~ShmHandle() {
+    if (ch) munmap(ch, sizeof(*ch));
+    if (sock_fd >= 0) ::close(sock_fd);
+  }
+};
+std::shared_ptr<ShmHandle> g_shm;
+bool g_shm_opening = false;
+bool g_shm_failed = false;
+
+inline void shm_futex_wake_one(std::atomic<uint32_t>* word) {
+  syscall(SYS_futex, word, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+}
+
+inline void shm_futex_wake_all(std::atomic<uint32_t>* word) {
+  syscall(SYS_futex, word, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+}
+
+inline bool shm_futex_wait(std::atomic<uint32_t>* word, uint32_t expect, int timeout_ms) {
+  timespec ts = {timeout_ms / 1000, static_cast<long>(timeout_ms % 1000) * 1000000L};
+  long r = syscall(SYS_futex, word, FUTEX_WAIT, expect, &ts, nullptr, 0);
+  return !(r < 0 && errno == ETIMEDOUT);
+}
+
+bool shm_peer_gone(int fd) {
+  if (fd < 0) return true;
+  pollfd p = {fd, POLLIN, 0};
+  if (poll(&p, 1, 0) <= 0) return false;
+  char c;
+  ssize_t n = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+  return n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR);
+}
 
 int dial() {
   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -301,11 +347,186 @@ void end_client() {
   g_idle.clear();
   // A call in flight holds its connection, and closes it as it returns.
   for (int fd : g_busy) shutdown(fd, SHUT_RDWR);
+  if (g_shm) {
+    g_shm->ch->closed.store(1, std::memory_order_seq_cst);
+    g_shm->ch->wakes_seq.fetch_add(1, std::memory_order_seq_cst);
+    shm_futex_wake_all(&g_shm->ch->wakes_seq);
+    g_shm->ch->doorbell.fetch_add(1, std::memory_order_seq_cst);
+    shm_futex_wake_all(&g_shm->ch->doorbell);
+    for (uint32_t i = 0; i < gpulink::kShmSlots; ++i)
+      shm_futex_wake_all(&g_shm->ch->slots[i].state);
+    if (g_shm->sock_fd >= 0) shutdown(g_shm->sock_fd, SHUT_RDWR);
+    g_shm.reset();
+  }
+  g_shm_opening = false;
+  g_shm_failed = false;
   if (g_region_fd >= 0) ::close(g_region_fd);
   g_region_fd = -1;
   g_client = g_key = 0;
   g_blocks.clear();
   g_generation++;
+}
+
+std::shared_ptr<ShmHandle> get_shm() {
+  uint64_t client = 0, key = 0;
+  uint32_t gen = 0;
+  {
+    std::lock_guard<std::mutex> hold(g_lock);
+    if (g_shm) return g_shm;
+    if (!g_client || g_shm_failed || g_shm_opening) return nullptr;
+    g_shm_opening = true;
+    client = g_client;
+    key = g_key;
+    gen = g_generation;
+  }
+  std::shared_ptr<ShmHandle> made;
+  int fd = dial();
+  if (fd >= 0) {
+    gpulink::Request rq{};
+    rq.magic = gpulink::kMagic;
+    rq.op = gpulink::kAttachShm;
+    rq.client = client;
+    rq.key = key;
+    gpulink::Reply rp{};
+    std::vector<uint8_t> bytes;
+    int shm_fd = -1;
+    if (exchange(fd, rq, nullptr, rp, bytes, &shm_fd) && rp.result == 0 && shm_fd >= 0) {
+      void* p = mmap(nullptr, sizeof(gpulink::ShmChannel), PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+      ::close(shm_fd);
+      if (p != MAP_FAILED) {
+        made = std::make_shared<ShmHandle>();
+        made->ch = static_cast<gpulink::ShmChannel*>(p);
+        made->sock_fd = fd;
+        fd = -1;
+      }
+    } else if (shm_fd >= 0) {
+      ::close(shm_fd);
+    }
+    if (fd >= 0) ::close(fd);
+  }
+  std::lock_guard<std::mutex> hold(g_lock);
+  g_shm_opening = false;
+  if (made && gen == g_generation && !g_shm) {
+    g_shm = made;
+    return g_shm;
+  }
+  if (!made && gen == g_generation) g_shm_failed = true;
+  return g_shm;
+}
+
+int32_t shm_wait_completions(const std::shared_ptr<ShmHandle>& h, const std::vector<uint64_t>& in,
+                             std::vector<uint64_t>& out) {
+  if ((in.size() != 1 && in.size() != 2) || out.size() != 1) return kIOReturnBadArgument;
+  const uint64_t expected = in[0];
+  gpulink::ShmChannel* ch = h->ch;
+  for (;;) {
+    uint64_t cur = ch->wakes.load(std::memory_order_acquire);
+    if (cur != expected) {
+      out[0] = cur;
+      return 0;
+    }
+    if (ch->closed.load(std::memory_order_acquire)) {
+      out[0] = cur;
+      return kIOReturnNotOpen;
+    }
+    const uint32_t seq = ch->wakes_seq.load(std::memory_order_acquire);
+    ch->wakes_waiters.fetch_add(1, std::memory_order_seq_cst);
+    cur = ch->wakes.load(std::memory_order_seq_cst);
+    if (cur != expected || ch->closed.load(std::memory_order_seq_cst) ||
+        ch->wakes_seq.load(std::memory_order_seq_cst) != seq) {
+      ch->wakes_waiters.fetch_sub(1, std::memory_order_relaxed);
+      continue;
+    }
+    const bool woke = shm_futex_wait(&ch->wakes_seq, seq, 200);
+    ch->wakes_waiters.fetch_sub(1, std::memory_order_relaxed);
+    if (!woke && shm_peer_gone(h->sock_fd)) {
+      out[0] = ch->wakes.load(std::memory_order_acquire);
+      return kIOReturnNotOpen;
+    }
+  }
+}
+
+bool shm_fast_rpc(const std::shared_ptr<ShmHandle>& h, uint32_t selector,
+                  const std::vector<uint64_t>& in, const std::string& struct_in,
+                  uint64_t struct_out_max, std::vector<uint64_t>& out,
+                  std::vector<uint8_t>& struct_out, int32_t* result_out) {
+  gpulink::ShmChannel* ch = h->ch;
+  if (ch->closed.load(std::memory_order_acquire)) return false;
+  int idx = -1;
+  {
+    std::lock_guard<std::mutex> hold(h->slot_lock);
+    for (uint32_t i = 0; i < gpulink::kShmSlots; ++i) {
+      if ((h->busy_mask & (1u << i)) == 0) {
+        h->busy_mask |= (1u << i);
+        idx = static_cast<int>(i);
+        break;
+      }
+    }
+  }
+  if (idx < 0) return false;
+  gpulink::ShmSlot& slot = ch->slots[idx];
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kMethod;
+  rq.selector = selector;
+  rq.scalars_in = static_cast<uint32_t>(in.size());
+  rq.scalars_out = static_cast<uint32_t>(out.size());
+  rq.struct_in_size = static_cast<uint32_t>(struct_in.size());
+  rq.struct_out_max = struct_out_max;
+  for (size_t i = 0; i < in.size(); ++i) rq.in[i] = in[i];
+  slot.req = rq;
+  if (!struct_in.empty()) memcpy(slot.payload, struct_in.data(), struct_in.size());
+  slot.state.store(gpulink::kShmSlotReqReady, std::memory_order_release);
+  ch->doorbell.fetch_add(1, std::memory_order_seq_cst);
+  if (ch->host_sleeping.load(std::memory_order_seq_cst) != 0) shm_futex_wake_one(&ch->doorbell);
+
+  // Brief yield for microsecond replies (Doorbell, SurfaceWrites, SurfaceRetire) to avoid futex syscalls.
+  for (int i = 0; i < 64; ++i) {
+    if (slot.state.load(std::memory_order_acquire) == gpulink::kShmSlotReplyReady) break;
+    if (ch->closed.load(std::memory_order_acquire)) break;
+    asm volatile("yield");
+  }
+  bool ok = false;
+  for (;;) {
+    uint32_t st = slot.state.load(std::memory_order_acquire);
+    if (st == gpulink::kShmSlotReplyReady) {
+      ok = true;
+      break;
+    }
+    if (ch->closed.load(std::memory_order_acquire)) break;
+    slot.guest_waiting.store(1, std::memory_order_seq_cst);
+    st = slot.state.load(std::memory_order_seq_cst);
+    if (st == gpulink::kShmSlotReplyReady) {
+      slot.guest_waiting.store(0, std::memory_order_relaxed);
+      ok = true;
+      break;
+    }
+    if (ch->closed.load(std::memory_order_seq_cst)) {
+      slot.guest_waiting.store(0, std::memory_order_relaxed);
+      break;
+    }
+    const bool woke = shm_futex_wait(&slot.state, st, 200);
+    slot.guest_waiting.store(0, std::memory_order_relaxed);
+    if (!woke && shm_peer_gone(h->sock_fd)) break;
+  }
+  if (ok) {
+    const gpulink::Reply rp = slot.rep;
+    const size_t n_out = std::min<size_t>(rp.struct_out_size, std::min<size_t>(struct_out_max, gpulink::kStructMax));
+    if (n_out) struct_out.assign(slot.payload, slot.payload + n_out);
+    else struct_out.clear();
+    for (size_t i = 0; i < out.size(); ++i) out[i] = rp.out[i];
+    slot.state.store(gpulink::kShmSlotIdle, std::memory_order_release);
+    *result_out = rp.result;
+  } else {
+    ch->closed.store(1, std::memory_order_seq_cst);
+    struct_out.clear();
+    *result_out = kIOReturnAborted;
+  }
+  {
+    std::lock_guard<std::mutex> hold(h->slot_lock);
+    h->busy_mask &= ~(1u << idx);
+  }
+  return true;
 }
 
 // The shared events' ports no process holds any more, which the host has yet to hear of
@@ -373,6 +594,18 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
         mmap(reinterpret_cast<void*>(g_window + it->first), it->second, PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
       g_blocks.erase(it);
+    }
+  }
+  if (op == gpulink::kMethod) {
+    if (selector == kRgfxSelWaitCompletions) {
+      if (auto h = get_shm()) return shm_wait_completions(h, in, out);
+    } else if (selector == kRgfxSelDoorbell || selector == kRgfxSelSubmitBatch ||
+               selector == kRgfxSelSurfaceRetire || selector == kRgfxSelSurfaceWrites) {
+      if (auto h = get_shm()) {
+        int32_t res = 0;
+        if (shm_fast_rpc(h, selector, in, struct_in, struct_out_max, out, struct_out, &res))
+          return res;
+      }
     }
   }
   uint32_t generation = 0;
@@ -538,6 +771,19 @@ void reset_after_fork() {
     for (int fd : g_busy) ::close(fd);
     g_idle.clear();
     g_busy.clear();
+    if (g_shm) {
+      if (g_shm->ch) {
+        munmap(g_shm->ch, sizeof(*g_shm->ch));
+        g_shm->ch = nullptr;
+      }
+      if (g_shm->sock_fd >= 0) {
+        ::close(g_shm->sock_fd);
+        g_shm->sock_fd = -1;
+      }
+      g_shm.reset();
+    }
+    g_shm_opening = false;
+    g_shm_failed = false;
     if (g_region_fd >= 0) ::close(g_region_fd);
     g_region_fd = -1;
     g_client = g_key = 0;
