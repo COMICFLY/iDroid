@@ -252,6 +252,14 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache("/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld");
+  // With the speech daemons disabled, Safari on 24B156 continuously rechecks
+  // dictation availability on its main thread. Skip that delegate callback.
+  if (!strcmp(path_buf, "/Applications/MobileSafari.app/MobileSafari")) {
+    constexpr uint64_t call = 0x1992fe7a8;
+    constexpr uint32_t nop = 0xd503201f;
+    if (vm::range_in_guest(call, 4) && *reinterpret_cast<uint32_t*>(call) == 0x95b4ae92)
+      vm::write_code(call, &nop, sizeof nop);
+  }
   commpage::install();
   loader::Image exe;
   if (int e = loader::map_executable(path_buf, &exe)) {
