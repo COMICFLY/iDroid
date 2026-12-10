@@ -1754,6 +1754,11 @@ int port_deallocate(uint32_t name) {
 int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs) {
   IpcHold h;
   if (task < 0 || task >= kMaxTasks || !g->tasks[task].used) return 4;
+  if (!name || name == kDead) {
+    if (right > 4) return 18;  // KERN_INVALID_VALUE
+    *refs = (name == kDead && right == 4) ? 1 : 0;
+    return 0;
+  }
   Entry* e = entry_in(task, name);
   if (!e) return 15;
   // An existing name can lack the requested right. WebKit checks SEND, then DEAD_NAME.
