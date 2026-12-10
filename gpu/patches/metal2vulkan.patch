@@ -605,7 +605,7 @@ index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..cc2e03c2d1bd84b81f4189fa952cc326
  mod error;
  mod event;
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 45de8de36205079ee291d19411ce04e9ca03bf13..552f694c7bf8dfbe70eef1f9949a8e3a62c92f6b 100644
+index 45de8de36205079ee291d19411ce04e9ca03bf13..cad28ecf03a3cc71b7e7d5d8f19dd3ddca14ae5e 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
 @@ -1093,6 +1093,14 @@ impl Pass {
@@ -636,25 +636,31 @@ index 45de8de36205079ee291d19411ce04e9ca03bf13..552f694c7bf8dfbe70eef1f9949a8e3a
          }
          Ok(pass)
      }
-@@ -1392,10 +1406,11 @@ pub(crate) fn ops(
-     };
-     let gap = |kind| Err(Error::Unsupported(Gap::RenderPass { kind }));
-     let store = match store {
--        StoreAction::DontCare
--        | StoreAction::Store
-+        StoreAction::DontCare | StoreAction::MultisampleResolve => {
-+            vk::AttachmentStoreOp::DONT_CARE
-+        }
-+        StoreAction::Store
-         | StoreAction::Unknown
--        | StoreAction::MultisampleResolve
-         | StoreAction::StoreAndMultisampleResolve => vk::AttachmentStoreOp::STORE,
-         StoreAction::CustomSampleDepthStore => return gap(RenderPassKind::StoreAction),
-     };
-@@ -1556,6 +1571,20 @@ fn target(
+@@ -1555,7 +1569,42 @@ fn target(
+     clear: vk::ClearValue,
      resolve: Option<Box<Resolve>>,
  ) -> Result<Target, Error> {
-     let (load, store) = ops(load, store)?;
+-    let (load, store) = ops(load, store)?;
++    let (load_op, mut store_op) = ops(load, store)?;
++    let memoryless = texture.descriptor().storage_mode == crate::StorageMode::Memoryless;
++    // Discard tile writeback when Metal says the attachment contents are not needed after the
++    // pass: MultisampleResolve (resolved into resolve_texture), Memoryless DontCare (never backed
++    // by DRAM in Metal), and non-loaded Depth/Stencil DontCare scratch targets. Non-memoryless
++    // colour DontCare stays STORE so read-only Load+DontCare or reused Private targets cannot have
++    // their DRAM/UBWC contents invalidated by Vulkan STORE_OP_DONT_CARE.
++    match store {
++        StoreAction::MultisampleResolve => {
++            store_op = vk::AttachmentStoreOp::DONT_CARE;
++        }
++        StoreAction::DontCare
++            if memoryless
++                || (attachment.aspects != vk::ImageAspectFlags::COLOR
++                    && load != LoadAction::Load) =>
++        {
++            store_op = vk::AttachmentStoreOp::DONT_CARE;
++        }
++        _ => {}
++    }
 +    // A colour the pass does not load (`DontCare`) begins cleared to zero bits. A fragment
 +    // function may read such a colour (`[[color(n)]]`) before any draw of the pass writes it, and
 +    // an Apple GPU answers zeros there, which a program like Core Animation's compositor relies
@@ -662,13 +668,15 @@ index 45de8de36205079ee291d19411ce04e9ca03bf13..552f694c7bf8dfbe70eef1f9949a8e3a
 +    // first draw. Vulkan's `DONT_CARE` leaves what the memory last held, which a tiled GPU
 +    // (Adreno) hands to that read as it is. A clear costs a tiled GPU a fill of its tile memory
 +    // and no read of the image. The clear value the caller gave a colour it does not load is the
-+    // default, zero.
-+    let load = match load == vk::AttachmentLoadOp::DONT_CARE
-+        && attachment.aspects == vk::ImageAspectFlags::COLOR
++    // default, zero. Transient memoryless depth/stencil attachments also skip `Zero::of` on
++    // creation, so clear them on `DontCare` too instead of leaving undefined tile contents.
++    let load = match load_op == vk::AttachmentLoadOp::DONT_CARE
++        && (attachment.aspects == vk::ImageAspectFlags::COLOR || memoryless)
 +    {
 +        true => vk::AttachmentLoadOp::CLEAR,
-+        false => load,
++        false => load_op,
 +    };
++    let store = store_op;
      let layout = match attachment.home {
          vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => vk::ImageLayout::ATTACHMENT_OPTIMAL,
          home => home,
@@ -1020,7 +1028,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..226fe295579ffb0d8da19cd9e200ebb3
          // into while the encoder holds it.
          unsafe { self.pass.end(&core.device, self.command) };
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 6613f2ea0c326f154f0f0bd81895e1574b968384..a1d976fd632f39ca4627c6264f8a209584b80384 100644
+index 6613f2ea0c326f154f0f0bd81895e1574b968384..47657920e11f139c3ebc6c1270f879e4b4c685dc 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
 @@ -5,15 +5,20 @@
@@ -1242,7 +1250,20 @@ index 6613f2ea0c326f154f0f0bd81895e1574b968384..a1d976fd632f39ca4627c6264f8a2095
      }
  }
  
-@@ -711,9 +799,9 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+@@ -641,9 +729,11 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+         (depth, stencil) => {
+             let t = depth.as_ref().or(stencil.as_ref()).expect("one is set");
+             let a = &t.attachment;
++            let memoryless =
++                t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless;
+             let aspect = |target: &Option<Target>, flag| match target {
+                 Some(t) => (t.load, t.store),
+-                None if a.aspects.contains(flag) => kept_ops,
++                None if a.aspects.contains(flag) && !memoryless => kept_ops,
+                 None => unused,
+             };
+             let (load, store) = aspect(depth, vk::ImageAspectFlags::DEPTH);
+@@ -711,9 +801,9 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
              stencil_resolve.map_or(vk::ResolveModeFlags::NONE, |r| r.mode),
          )
      });
@@ -1362,7 +1383,7 @@ index ac68cedef78b5f742e736ac7cd9c45f142593259..358c9a4514eb839ebf90c32297a83b20
  fn second_planes_are_colours_past_metal_s() {
      let ([colors, _, depth_stencil], _) =
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..6817a6778fa3810c291de5200eb7ea5fa7a5ce02 100644
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..717c279c3df1d28758030e584efe33dee13b9790 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -2385,8 +2385,10 @@ impl Device {
@@ -1451,7 +1472,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..6817a6778fa3810c291de5200eb7ea5f
              ..*self
          }
      }
-@@ -3882,9 +3900,61 @@ fn planned(
+@@ -3882,9 +3900,65 @@ fn planned(
              plan.plane_loop = fits(&core.image_format_properties(&info));
          }
      }
@@ -1475,13 +1496,17 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..6817a6778fa3810c291de5200eb7ea5f
      if !plan.read && !attachment_reads {
          plan.sampled = None;
      }
-+    // A Memoryless render target on a tiled device without the feedback loop (own-inputs
-+    // subpasses) can use TRANSIENT_ATTACHMENT + LAZILY_ALLOCATED so tile memory is never
-+    // backed by or flushed to DRAM.
++    // A Memoryless depth/stencil or multisampled render target on a tiled device without the
++    // feedback loop can use TRANSIENT_ATTACHMENT + LAZILY_ALLOCATED so tile memory is never
++    // backed by DRAM. Single-sample color Memoryless targets keep regular DeviceLocal storage
++    // (STORE_OP_DONT_CARE + LOAD_OP_CLEAR already eliminates GMEM<->DRAM traffic) to avoid
++    // Adreno 750 two-subpass / GENERAL-layout interactions with transient color images.
 +    if d.storage_mode == StorageMode::Memoryless
 +        && !core.feedback_loop
 +        && core.lazily_allocated != 0
 +        && usage == TextureUsage::RENDER_TARGET
++        && (plan.aspects != vk::ImageAspectFlags::COLOR
++            || plan.samples != vk::SampleCountFlags::TYPE_1)
 +        && !plan.extended
 +        && plan.view_formats.is_empty()
 +        && plan.second_of(d).is_none()
@@ -1513,7 +1538,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..6817a6778fa3810c291de5200eb7ea5f
      Ok(plan)
  }
  
-@@ -4171,6 +4241,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
+@@ -4171,6 +4245,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
          linear_loop: false,
          linear_inputs: false,
          plane_loop: false,
@@ -1521,7 +1546,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..6817a6778fa3810c291de5200eb7ea5f
      })
  }
  
-@@ -4880,8 +4951,11 @@ impl Made {
+@@ -4880,8 +4955,11 @@ impl Made {
          let bits = requirements.memory_type_bits;
          // A place in a texture block where the image takes the blocks' memory type and the device
          // does not require an allocation of its own for it (preferring one is no reason): one of
@@ -1535,7 +1560,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..6817a6778fa3810c291de5200eb7ea5f
              && bits & (1 << core.memory_type(MemoryClass::Private)) != 0;
          // Where the device-local memory has no texture block left, memory of its own.
          let pooled = match placed && matches!(bind, Bind::Pooled) {
-@@ -4923,10 +4997,20 @@ impl Made {
+@@ -4923,10 +5001,20 @@ impl Made {
              )
          } else {
              // Vulkan gives every image of no external handle type a device-local type.
