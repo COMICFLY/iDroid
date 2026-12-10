@@ -97,12 +97,16 @@ index a4b510afd6e73bde83b9c8b1375d338b150075ef..784988530109433f64f2b74df188c825
          counters.read_cache_data();
          // SAFETY: the cache is the device's.
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..73eb47b286865327ed9615c6c39dbd056821033f 100644
+index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..7585a355b07e8416af303596e701fb7fe962ee8c 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -266,6 +266,9 @@ pub(crate) struct Core {
+@@ -265,7 +265,13 @@ pub(crate) struct Core {
+     /// The device-local memory types, one bit each: a texture's image takes the first its
      /// requirements allow.
      pub(crate) device_local: u32,
++    /// The device-local, lazily-allocated memory types, one bit each: transient memoryless
++    /// attachments prefer one so tile-based GPUs keep them in on-chip tile memory with no DRAM.
++    pub(crate) lazily_allocated: u32,
      unified_memory: bool,
 +    /// Whether the driver's `vkCmdFillBuffer` writes nothing for some ranges
 +    /// ([`Core::fill_skips`]).
@@ -110,7 +114,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..73eb47b286865327ed9615c6c39dbd05
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -276,6 +279,10 @@ pub(crate) struct Core {
+@@ -276,6 +282,10 @@ pub(crate) struct Core {
      /// pipeline of a state whose functions can read a texture, which takes the loop's colour flag
      /// at the state's make (`crate::render::Draws::reads_textures`).
      pub(crate) feedback_loop: bool,
@@ -121,7 +125,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..73eb47b286865327ed9615c6c39dbd05
      /// Without the loop, every pass renders through a render pass object (`crate::render_pass`):
      /// the render pass objects the device keeps.
      pub(crate) render_passes: crate::render_pass::RenderPasses,
-@@ -674,6 +681,7 @@ impl Device {
+@@ -674,6 +684,7 @@ impl Device {
              mut portability,
              mut feedback_loop,
              mut divisor,
@@ -129,7 +133,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..73eb47b286865327ed9615c6c39dbd05
              mut border_swizzle,
              mut linear_attachment,
              mut fault,
-@@ -731,6 +739,9 @@ impl Device {
+@@ -731,6 +742,9 @@ impl Device {
          if capabilities.feedback_loop {
              features = features.push_next(&mut feedback_loop);
          }
@@ -139,7 +143,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..73eb47b286865327ed9615c6c39dbd05
          if enabled(ash::khr::vertex_attribute_divisor::NAME)
              || enabled(ash::ext::vertex_attribute_divisor::NAME)
          {
-@@ -941,6 +952,9 @@ impl Device {
+@@ -941,6 +955,9 @@ impl Device {
              arena_budget: crate::arena::budget(&capabilities.memory, max_block_len),
              max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
          };
@@ -149,9 +153,27 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..73eb47b286865327ed9615c6c39dbd05
          let resolve_modes = ResolveModes {
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -978,10 +992,12 @@ impl Device {
+@@ -954,6 +971,15 @@ impl Device {
+                     .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+             })
+             .fold(0, |bits, (index, _)| bits | 1 << index);
++        let lazily_allocated = (0u32..)
++            .zip(capabilities.memory.memory_types_as_slice())
++            .filter(|(_, kind)| {
++                kind.property_flags.contains(
++                    vk::MemoryPropertyFlags::DEVICE_LOCAL
++                        | vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
++                )
++            })
++            .fold(0, |bits, (index, _)| bits | 1 << index);
+ 
+         let work = Work::new();
+         let alignment = memory::buffer_alignment(&device);
+@@ -977,11 +1003,14 @@ impl Device {
+             memory_types,
              coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
              device_local,
++            lazily_allocated,
              unified_memory,
 +            fill_skips,
              counters,
@@ -162,7 +184,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..73eb47b286865327ed9615c6c39dbd05
              render_passes,
              fault,
              mesh,
-@@ -2031,6 +2047,14 @@ impl Core {
+@@ -2031,6 +2060,14 @@ impl Core {
          self.unified_memory
      }
  
@@ -583,7 +605,7 @@ index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..cc2e03c2d1bd84b81f4189fa952cc326
  mod error;
  mod event;
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 45de8de36205079ee291d19411ce04e9ca03bf13..1520ed1f2a9259a9bb05008b6b0bf6e37fafc256 100644
+index 45de8de36205079ee291d19411ce04e9ca03bf13..552f694c7bf8dfbe70eef1f9949a8e3a62c92f6b 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
 @@ -1093,6 +1093,14 @@ impl Pass {
@@ -614,7 +636,22 @@ index 45de8de36205079ee291d19411ce04e9ca03bf13..1520ed1f2a9259a9bb05008b6b0bf6e3
          }
          Ok(pass)
      }
-@@ -1556,6 +1570,20 @@ fn target(
+@@ -1392,10 +1406,11 @@ pub(crate) fn ops(
+     };
+     let gap = |kind| Err(Error::Unsupported(Gap::RenderPass { kind }));
+     let store = match store {
+-        StoreAction::DontCare
+-        | StoreAction::Store
++        StoreAction::DontCare | StoreAction::MultisampleResolve => {
++            vk::AttachmentStoreOp::DONT_CARE
++        }
++        StoreAction::Store
+         | StoreAction::Unknown
+-        | StoreAction::MultisampleResolve
+         | StoreAction::StoreAndMultisampleResolve => vk::AttachmentStoreOp::STORE,
+         StoreAction::CustomSampleDepthStore => return gap(RenderPassKind::StoreAction),
+     };
+@@ -1556,6 +1571,20 @@ fn target(
      resolve: Option<Box<Resolve>>,
  ) -> Result<Target, Error> {
      let (load, store) = ops(load, store)?;
@@ -873,7 +910,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..8ef05bc36fc3c0fa0e9238319f71f5a9
          module,
          entry,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 61b0456130da71e8dff08825e847f6be9ac3fb5e..db495cd17643488cd47cb8fa5bdf7adb8acf8b66 100644
+index 61b0456130da71e8dff08825e847f6be9ac3fb5e..226fe295579ffb0d8da19cd9e200ebb32c1fa2e1 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -2528,10 +2528,10 @@ impl RenderCommandEncoder {
@@ -969,6 +1006,19 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..db495cd17643488cd47cb8fa5bdf7adb
              {
                  found.in_place.colors.push(color);
                  continue;
+@@ -5094,6 +5127,12 @@ impl RenderCommandEncoder {
+         let building = (self.building.as_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+         let core = &*self.core;
++        if self.pass.targets().any(|t| t.store == vk::AttachmentStoreOp::DONT_CARE) {
++            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
++                eprintln!("metal2vulkan: interrupt() on pass with DONT_CARE store op");
++            }
++        }
+         // SAFETY: the command buffer is inside the pass's rendering, which nothing else records
+         // into while the encoder holds it.
+         unsafe { self.pass.end(&core.device, self.command) };
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
 index 6613f2ea0c326f154f0f0bd81895e1574b968384..a1d976fd632f39ca4627c6264f8a209584b80384 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
@@ -1312,10 +1362,23 @@ index ac68cedef78b5f742e736ac7cd9c45f142593259..358c9a4514eb839ebf90c32297a83b20
  fn second_planes_are_colours_past_metal_s() {
      let ([colors, _, depth_stencil], _) =
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d7075cab49a 100644
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..6817a6778fa3810c291de5200eb7ea5fa7a5ce02 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -2798,6 +2798,11 @@ struct Plan {
+@@ -2385,8 +2385,10 @@ impl Device {
+             },
+         });
+         core.counters.rise(Gauge::Textures);
+-        // A clear zeroes it in its move home.
+-        let zero = placed.then(|| Zero::of(&plan, d.mipmap_level_count, &shape));
++        // A clear zeroes it in its move home; transient memoryless attachments live only in
++        // on-chip tile memory and have no transfer-dst usage (their pass clears them on load).
++        let transient = plan.usage.contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT);
++        let zero = (placed && !transient).then(|| Zero::of(&plan, d.mipmap_level_count, &shape));
+         // An image in place over a buffer is the buffer's linear image, which keeps its home,
+         // general, as any other keeps its own, shader-read-only or general: a pass moves it from
+         // there to the feedback layout and back where it took the feedback usage
+@@ -2798,6 +2800,11 @@ struct Plan {
      /// query makes the plane with the sampled and feedback usages at the texture's extent
      /// ([`planned`]).
      plane_loop: bool,
@@ -1327,7 +1390,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
  }
  
  impl Plan {
-@@ -2880,6 +2885,8 @@ impl Plan {
+@@ -2880,6 +2887,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -1336,7 +1399,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
              view_formats: self.view_formats.clone(),
              ..*self
          }
-@@ -2896,6 +2903,8 @@ impl Plan {
+@@ -2896,6 +2905,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -1345,7 +1408,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
              ..self.unextended()
          }
      }
-@@ -2912,6 +2921,7 @@ impl Plan {
+@@ -2912,6 +2923,7 @@ impl Plan {
      fn second_plane(&self, format: vk::Format, components: vk::ComponentMapping) -> Plan {
          let render = self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
          let looped = render && self.plane_loop;
@@ -1353,7 +1416,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
          let sampled = self.read || looped;
          let mut usage = vk::ImageUsageFlags::TRANSFER_DST;
          if sampled {
-@@ -2923,6 +2933,9 @@ impl Plan {
+@@ -2923,6 +2935,9 @@ impl Plan {
          if looped {
              usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
          }
@@ -1363,7 +1426,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
          Plan {
              format,
              usage,
-@@ -2931,10 +2944,11 @@ impl Plan {
+@@ -2931,10 +2946,11 @@ impl Plan {
              storage: false,
              twin: None,
              storage_reads: false,
@@ -1379,7 +1442,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
              },
              extended: false,
              attachment_word: None,
-@@ -2949,6 +2963,8 @@ impl Plan {
+@@ -2949,6 +2965,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -1388,7 +1451,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
              ..*self
          }
      }
-@@ -3882,6 +3898,23 @@ fn planned(
+@@ -3882,9 +3900,61 @@ fn planned(
              plan.plane_loop = fits(&core.image_format_properties(&info));
          }
      }
@@ -1412,7 +1475,45 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
      if !plan.read && !attachment_reads {
          plan.sampled = None;
      }
-@@ -4171,6 +4204,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
++    // A Memoryless render target on a tiled device without the feedback loop (own-inputs
++    // subpasses) can use TRANSIENT_ATTACHMENT + LAZILY_ALLOCATED so tile memory is never
++    // backed by or flushed to DRAM.
++    if d.storage_mode == StorageMode::Memoryless
++        && !core.feedback_loop
++        && core.lazily_allocated != 0
++        && usage == TextureUsage::RENDER_TARGET
++        && !plan.extended
++        && plan.view_formats.is_empty()
++        && plan.second_of(d).is_none()
++        && plan.attachment_word.is_none()
++    {
++        let attach_only = plan.usage
++            & (vk::ImageUsageFlags::COLOR_ATTACHMENT
++                | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
++                | vk::ImageUsageFlags::INPUT_ATTACHMENT);
++        let color_ok = plan.aspects != vk::ImageAspectFlags::COLOR
++            || attach_only.contains(vk::ImageUsageFlags::INPUT_ATTACHMENT);
++        if !attach_only.is_empty() && color_ok {
++            let transient_usage = attach_only | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
++            let tinfo = vk::PhysicalDeviceImageFormatInfo2::default()
++                .format(plan.image_format())
++                .ty(shape.image_type)
++                .tiling(vk::ImageTiling::OPTIMAL)
++                .usage(transient_usage)
++                .flags(plan.flags(shape));
++            if takes(&core.image_format_properties(&tinfo)) {
++                plan.usage = transient_usage;
++                plan.attachment_reads = false;
++                plan.sampled = None;
++                plan.resolves = false;
++                plan.cube = false;
++            }
++        }
++    }
+     Ok(plan)
+ }
+ 
+@@ -4171,6 +4241,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
          linear_loop: false,
          linear_inputs: false,
          plane_loop: false,
@@ -1420,6 +1521,44 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..ac63587694c0d5c8563e12743dbf4d70
      })
  }
  
+@@ -4880,8 +4951,11 @@ impl Made {
+         let bits = requirements.memory_type_bits;
+         // A place in a texture block where the image takes the blocks' memory type and the device
+         // does not require an allocation of its own for it (preferring one is no reason): one of
+-        // its own length where it is longer than a block.
+-        let placed = dedicated.requires_dedicated_allocation == vk::FALSE
++        // its own length where it is longer than a block. Transient memoryless images take their
++        // own lazily-allocated memory instead of the Private DRAM pool.
++        let transient = plan.image_usage().contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT);
++        let placed = !transient
++            && dedicated.requires_dedicated_allocation == vk::FALSE
+             && bits & (1 << core.memory_type(MemoryClass::Private)) != 0;
+         // Where the device-local memory has no texture block left, memory of its own.
+         let pooled = match placed && matches!(bind, Bind::Pooled) {
+@@ -4923,10 +4997,20 @@ impl Made {
+             )
+         } else {
+             // Vulkan gives every image of no external handle type a device-local type.
++            // Transient memoryless images prefer a lazily-allocated device-local type so the
++            // driver commits zero physical DRAM pages.
++            let lazy = if transient {
++                bits & core.lazily_allocated
++            } else {
++                0
++            };
+             let local = bits & core.device_local;
+-            let memory_type = match local {
+-                0 => bits.trailing_zeros(),
+-                _ => local.trailing_zeros(),
++            let memory_type = if lazy != 0 {
++                lazy.trailing_zeros()
++            } else if local != 0 {
++                local.trailing_zeros()
++            } else {
++                bits.trailing_zeros()
+             };
+             let mut own = vk::MemoryDedicatedAllocateInfo::default().image(image);
+             let allocate = vk::MemoryAllocateInfo::default()
 diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
 index b47f824f56d0ebb5174aa571c8bcfbf1de880d59..da427cd13e8d0c1de523cac6d5960ed83ca3afa2 100644
 --- a/crates/metal2vulkan/src/cache/codec.rs
